@@ -2,8 +2,8 @@
 //!
 //! Every request carries the SMTP server and credentials to use, so the binary is stateless.
 //!
-//! `smtp-http-relay [--bind ADDRESS]` listens on 127.0.0.1:8025 by default, or on 0.0.0.0:$PORT
-//! when the `PORT` environment variable is set (as hosting platforms do).
+//! `smtp-http-relay [--bind ADDRESS]` listens on 127.0.0.1:8025 by default, or on `$IP:$PORT`
+//! when hosting platforms set these environment variables (`IP` defaults to 0.0.0.0).
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -302,6 +302,21 @@ fn reply(code: StatusCode, error: &str) -> (StatusCode, Json<Reply>) {
 
 fn bind_address() -> String {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "usage: smtp-http-relay [--bind ADDRESS]   (default 127.0.0.1:8025, or $IP:$PORT)\n\
+             Reads {CONFIG_FILE} next to the binary, if present (tokens = [\"…\"])."
+        );
+        std::process::exit(0);
+    }
+    bind_address_from(
+        &args,
+        std::env::var("IP").ok().as_deref(),
+        std::env::var("PORT").ok().as_deref(),
+    )
+}
+
+pub fn bind_address_from(args: &[String], ip: Option<&str>, port: Option<&str>) -> String {
     if let Some(i) = args.iter().position(|a| a == "--bind" || a == "-b") {
         if let Some(addr) = args.get(i + 1) {
             return addr.clone();
@@ -310,16 +325,13 @@ fn bind_address() -> String {
     if let Some(flag) = args.iter().find(|a| a.starts_with("--bind=")) {
         return flag["--bind=".len()..].to_string();
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "usage: smtp-http-relay [--bind ADDRESS]   (default 127.0.0.1:8025, or 0.0.0.0:$PORT)\n\
-             Reads {CONFIG_FILE} next to the binary, if present (tokens = [\"…\"])."
-        );
-        std::process::exit(0);
-    }
-    match std::env::var("PORT") {
-        Ok(port) => format!("0.0.0.0:{port}"),
-        Err(_) => "127.0.0.1:8025".to_string(),
+    let Some(port) = port else {
+        return "127.0.0.1:8025".to_string();
+    };
+    match ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+        Some(ip) if ip.contains(':') && !ip.starts_with('[') => format!("[{ip}]:{port}"),
+        Some(ip) => format!("{ip}:{port}"),
+        None => format!("0.0.0.0:{port}"),
     }
 }
 
@@ -533,6 +545,39 @@ mod tests {
             "typos must not go unnoticed"
         );
         assert!(Config::parse("tokens = \"a\"").is_err());
+    }
+
+    #[test]
+    fn picks_the_bind_address() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(bind_address_from(&[], None, None), "127.0.0.1:8025");
+        assert_eq!(bind_address_from(&[], None, Some("8101")), "0.0.0.0:8101");
+        assert_eq!(
+            bind_address_from(&[], Some("10.0.0.7"), Some("8101")),
+            "10.0.0.7:8101"
+        );
+        assert_eq!(
+            bind_address_from(&[], Some("fd00::5:55f8"), Some("8101")),
+            "[fd00::5:55f8]:8101",
+            "IPv6 needs brackets"
+        );
+        assert_eq!(
+            bind_address_from(&[], Some("fd00::5:55f8"), None),
+            "127.0.0.1:8025",
+            "IP alone is not enough"
+        );
+        assert_eq!(
+            bind_address_from(
+                &args(&["relay", "--bind", "[::1]:9000"]),
+                Some("x"),
+                Some("1")
+            ),
+            "[::1]:9000"
+        );
+        assert_eq!(
+            bind_address_from(&args(&["relay", "--bind=:::9000"]), None, None),
+            ":::9000"
+        );
     }
 
     #[test]

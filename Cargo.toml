@@ -1,6 +1,6 @@
 [package]
 name = "smtp-http-relay"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "A simple SMTP relay to use from web pages in JavaScript."
 license = "AGPL-3.0-or-later"
