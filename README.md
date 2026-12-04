@@ -5,7 +5,7 @@ relay/proxy, which accepts CORS headers.
 
 This is a barebones binary to run as a service, which will proxy things for
 you. It doesn't need any configuration, except chosing the port and adding
-SSL/TLS on top.
+SSL/TLS on top. Optionally, it can require a token on each request.
 
 ## Run
 
@@ -18,6 +18,17 @@ PORT=9000 ./smtp-http-relay
 ```
 
 The SMTP server and credentials travel with each request.
+
+## Require a token
+
+To restrict who can use the relay, a `smtp-http-relay.toml` file can contain a listing of the accepted tokens. This file need to sitnext to the binary.
+
+```toml
+tokens = ["3f9a4c0e8b7d2f1a", "another-token"]
+```
+
+Requests to `POST /send` must then carry a
+`Authorization: Bearer <token>` header.
 
 ## Send an email
 
@@ -52,7 +63,10 @@ From a web page:
 ```js
 await fetch("https://relay.anonymous.ninja/send", {
   method: "POST",
-  headers: {"Content-Type": "application/json"},
+  headers: {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer 3f9a4c0e8b7d2f1a",  // only if the relay requires a token
+  },
   body: JSON.stringify({
     smtp: {
         host: "smtp.anonymous.ninja",

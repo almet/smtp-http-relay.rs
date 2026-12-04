@@ -1,19 +1,18 @@
 //! A tiny SMTP relay: an HTTP `POST /send` with a JSON body becomes an email sent over SMTP.
 //!
 //! Every request carries the SMTP server and credentials to use, so the binary is stateless.
-
-//! There is nothing to configure: every request carries the SMTP server and credentials
-//! to use.
 //!
 //! `smtp-http-relay [--bind ADDRESS]` listens on 127.0.0.1:8025 by default, or on 0.0.0.0:$PORT
 //! when the `PORT` environment variable is set (as hosting platforms do).
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
-    extract::State,
-    http::{header, Method, StatusCode},
+    extract::{Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -28,6 +27,36 @@ use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer};
 
 /// Max attachments 25MiB, should be plenty!
 pub const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+
+pub const CONFIG_FILE: &str = "smtp-http-relay.toml";
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub tokens: Option<Vec<String>>,
+}
+
+impl Config {
+    pub fn parse(toml: &str) -> Result<Config, String> {
+        toml::from_str(toml).map_err(|e| e.to_string())
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Config, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Config::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn default_path() -> Result<PathBuf, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate the binary: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
+        Ok(dir.join(CONFIG_FILE))
+    }
+}
 
 /// Body of `POST /send`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -176,28 +205,80 @@ struct Reply {
     error: Option<String>,
 }
 
-pub fn app(mailer: Arc<dyn Mailer>) -> Router {
+#[derive(Clone)]
+pub struct AppState {
+    pub mailer: Arc<dyn Mailer>,
+    pub config: Arc<Config>,
+}
+
+pub fn app(mailer: Arc<dyn Mailer>, config: Config) -> Router {
+    let state = AppState {
+        mailer,
+        config: Arc::new(config),
+    };
     let cors = CorsLayer::new()
         .allow_origin(tower_http::cors::Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
     Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/send", post(send))
+        .route(
+            "/send",
+            post(send).layer(middleware::from_fn_with_state(state.clone(), require_token)),
+        )
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(cors)
-        .with_state(mailer)
+        .with_state(state)
+}
+
+/// Lets the request through when no tokens are configured, or when it carries one of them.
+async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(tokens) = &state.config.tokens else {
+        return next.run(request).await;
+    };
+    match bearer_token(request.headers()) {
+        Some(presented) if tokens.iter().any(|t| constant_time_eq(t, presented)) => {
+            next.run(request).await
+        }
+        _ => (
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            reply(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid token (expected header: Authorization: Bearer <token>)",
+            ),
+        )
+            .into_response(),
+    }
+}
+
+/// The token of an `Authorization: Bearer <token>` header, if any.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
+}
+
+/// Compares two secrets without leaking where they differ through timing.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn send(
-    State(mailer): State<Arc<dyn Mailer>>,
+    State(state): State<AppState>,
     Json(req): Json<SendRequest>,
 ) -> (StatusCode, Json<Reply>) {
     let message = match build_message(&req) {
         Ok(m) => m,
         Err(e) => return reply(StatusCode::BAD_REQUEST, &e),
     };
-    match mailer.send(&req.smtp, message).await {
+    match state.mailer.send(&req.smtp, message).await {
         Ok(()) => (
             StatusCode::OK,
             Json(Reply {
@@ -231,7 +312,8 @@ fn bind_address() -> String {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "usage: smtp-http-relay [--bind ADDRESS]   (default 127.0.0.1:8025, or 0.0.0.0:$PORT)"
+            "usage: smtp-http-relay [--bind ADDRESS]   (default 127.0.0.1:8025, or 0.0.0.0:$PORT)\n\
+             Reads {CONFIG_FILE} next to the binary, if present (tokens = [\"…\"])."
         );
         std::process::exit(0);
     }
@@ -241,8 +323,29 @@ fn bind_address() -> String {
     }
 }
 
+fn load_config() -> (Config, String) {
+    let path = Config::default_path().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let config = Config::load(&path).unwrap_or_else(|e| {
+        eprintln!("invalid configuration: {e}");
+        std::process::exit(2);
+    });
+    let summary = match &config.tokens {
+        Some(tokens) => format!(
+            "{} token(s) from {} required on POST /send",
+            tokens.len(),
+            path.display()
+        ),
+        None => format!("none ({} not found or without tokens)", path.display()),
+    };
+    (config, summary)
+}
+
 #[tokio::main]
 async fn main() {
+    let (config, auth) = load_config();
     let bind = bind_address();
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -251,7 +354,8 @@ async fn main() {
             std::process::exit(2);
         });
     println!("smtp-http-relay listening on http://{bind}  (POST /send, GET /health)");
-    axum::serve(listener, app(Arc::new(SmtpMailer)))
+    println!("authentication: {auth}");
+    axum::serve(listener, app(Arc::new(SmtpMailer), config))
         .await
         .expect("http server");
 }
@@ -301,20 +405,37 @@ mod tests {
     }"#;
 
     async fn post(mailer: Arc<dyn Mailer>, json: &str) -> StatusCode {
-        let request = Request::builder()
+        post_with(mailer, Config::default(), None, json).await
+    }
+
+    async fn post_with(
+        mailer: Arc<dyn Mailer>,
+        config: Config,
+        authorization: Option<&str>,
+        json: &str,
+    ) -> StatusCode {
+        let mut request = Request::builder()
             .method("POST")
             .uri("/send")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, "https://channel6.press")
-            .body(Body::from(json.to_string()))
-            .unwrap();
-        let response = app(mailer).oneshot(request).await.unwrap();
+            .header(header::ORIGIN, "https://channel6.press");
+        if let Some(value) = authorization {
+            request = request.header(header::AUTHORIZATION, value);
+        }
+        let request = request.body(Body::from(json.to_string())).unwrap();
+        let response = app(mailer, config).oneshot(request).await.unwrap();
         assert_eq!(
             response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
             "*",
             "CORS header missing"
         );
         response.status()
+    }
+
+    fn with_tokens(tokens: &[&str]) -> Config {
+        Config {
+            tokens: Some(tokens.iter().map(|t| t.to_string()).collect()),
+        }
     }
 
     #[test]
@@ -352,5 +473,71 @@ mod tests {
     #[tokio::test]
     async fn reports_a_failing_smtp_server() {
         assert_eq!(post(Arc::new(Down), TIP).await, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn requires_a_token_when_some_are_configured() {
+        let config = with_tokens(&["shredder", "krang"]);
+        let recorder = Arc::new(Recorder::default());
+        let attempt =
+            |authorization| post_with(recorder.clone(), config.clone(), authorization, TIP);
+        assert_eq!(attempt(None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            attempt(Some("Bearer splinter")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(attempt(Some("Bearer ")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(attempt(Some("Basic krang")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(attempt(Some("Bearer kran")).await, StatusCode::UNAUTHORIZED);
+        assert!(recorder.0.lock().unwrap().is_empty(), "nothing sent so far");
+        assert_eq!(attempt(Some("Bearer krang")).await, StatusCode::OK);
+        assert_eq!(attempt(Some("bearer shredder")).await, StatusCode::OK);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_token_list_refuses_everybody() {
+        let status = post_with(
+            Arc::new(Recorder::default()),
+            with_tokens(&[]),
+            Some("Bearer anything"),
+            TIP,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn health_needs_no_token() {
+        let request = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(Arc::new(Recorder::default()), with_tokens(&["krang"]))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn parses_the_config_file() {
+        assert_eq!(
+            Config::parse("tokens = [\"a\", \"b\"]").unwrap(),
+            with_tokens(&["a", "b"])
+        );
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+        assert_eq!(Config::parse("tokens = []").unwrap(), with_tokens(&[]));
+        assert!(
+            Config::parse("token = [\"a\"]").is_err(),
+            "typos must not go unnoticed"
+        );
+        assert!(Config::parse("tokens = \"a\"").is_err());
+    }
+
+    #[test]
+    fn a_missing_config_file_means_no_authentication() {
+        let path = std::env::temp_dir().join("smtp-http-relay-does-not-exist.toml");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
     }
 }
